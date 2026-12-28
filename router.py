@@ -25,6 +25,7 @@ class ModelConfig:
     model_name: str
     api_key_env: str
     specialties: List[str]
+    priority: int = 50
 
 
 def get_provider(model: ModelConfig) -> str:
@@ -55,21 +56,24 @@ class ModelRegistry:
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai",
                     model_name="gemini-2.5-flash",
                     api_key_env="GEMINI_API_KEY",
-                    specialties=["planner", "general"]
+                    specialties=["planner", "general"],
+                    priority=90
                 ),
                 ModelConfig(
                     id="coder-default",
                     base_url="https://api.groq.com/openai/v1",
                     model_name="llama-3.3-70b-versatile",
                     api_key_env="GROQ_API_KEY",
-                    specialties=["coder", "implementation"]
+                    specialties=["coder", "implementation"],
+                    priority=85
                 ),
                 ModelConfig(
                     id="reviewer-default",
                     base_url="https://openrouter.ai/api/v1",
                     model_name="deepseek/deepseek-chat",
                     api_key_env="OPENROUTER_API_KEY",
-                    specialties=["reviewer", "security"]
+                    specialties=["reviewer", "security"],
+                    priority=80
                 )
             ]
             return
@@ -83,12 +87,13 @@ class ModelRegistry:
                         base_url=m.get("base_url", ""),
                         model_name=m.get("model_name", ""),
                         api_key_env=m.get("api_key_env", ""),
-                        specialties=m.get("specialties", [])
+                        specialties=m.get("specialties", []),
+                        priority=m.get("priority", 50) if m.get("priority") is not None else 50
                     )
                 )
 
     def find_by_specialty(self, specialty: str) -> List[ModelConfig]:
-        """Return models matching specialty, sorted by relevance (exact match first)."""
+        """Return models matching specialty, sorted by relevance (exact match first) and priority."""
         matches = []
         others = []
         for model in self.models:
@@ -96,6 +101,8 @@ class ModelRegistry:
                 matches.append(model)
             else:
                 others.append(model)
+        matches.sort(key=lambda m: m.priority, reverse=True)
+        others.sort(key=lambda m: m.priority, reverse=True)
         return matches + others
 
 
@@ -130,10 +137,102 @@ class AIRouter:
                 )
                 """
             )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_stats (
+                    model_id TEXT PRIMARY KEY,
+                    successes INTEGER DEFAULT 0,
+                    failures INTEGER DEFAULT 0
+                )
+                """
+            )
             conn.commit()
             conn.close()
         except Exception as e:
             self.log(f"Failed to initialize cache database: {e}")
+
+    def _ensure_stats_table(self):
+        try:
+            conn = sqlite3.connect(self.cache_path)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_stats (
+                    model_id TEXT PRIMARY KEY,
+                    successes INTEGER DEFAULT 0,
+                    failures INTEGER DEFAULT 0
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            self.log(f"Failed to ensure model_stats table: {e}")
+
+    def _get_model_stats(self, model_id: str) -> tuple:
+        self._ensure_stats_table()
+        try:
+            conn = sqlite3.connect(self.cache_path)
+            cursor = conn.cursor()
+            cursor.execute("SELECT successes, failures FROM model_stats WHERE model_id = ?", (model_id,))
+            row = cursor.fetchone()
+            conn.close()
+            if row:
+                return (row[0] or 0, row[1] or 0)
+        except Exception as e:
+            self.log(f"Model stats read error: {e}")
+        return (0, 0)
+
+    def _record_success(self, model_id: str):
+        self._ensure_stats_table()
+        try:
+            conn = sqlite3.connect(self.cache_path)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO model_stats (model_id, successes, failures)
+                VALUES (?, 1, 0)
+                ON CONFLICT(model_id) DO UPDATE SET successes = successes + 1
+                """,
+                (model_id,)
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            self.log(f"Model stats success record error: {e}")
+
+    def _record_failure(self, model_id: str):
+        self._ensure_stats_table()
+        try:
+            conn = sqlite3.connect(self.cache_path)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO model_stats (model_id, successes, failures)
+                VALUES (?, 0, 1)
+                ON CONFLICT(model_id) DO UPDATE SET failures = failures + 1
+                """,
+                (model_id,)
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            self.log(f"Model stats failure record error: {e}")
+
+    def _calculate_effective_score(self, model: ModelConfig) -> int:
+        successes, failures = self._get_model_stats(model.id)
+        return model.priority + (successes * 5) - (failures * 15)
+
+    def _rank_candidates(self, candidates: List[ModelConfig], specialty: Optional[str] = None) -> List[ModelConfig]:
+        if not specialty:
+            return sorted(candidates, key=lambda m: self._calculate_effective_score(m), reverse=True)
+        
+        matches = [m for m in candidates if specialty.lower() in [s.lower() for s in m.specialties]]
+        others = [m for m in candidates if specialty.lower() not in [s.lower() for s in m.specialties]]
+        
+        matches.sort(key=lambda m: self._calculate_effective_score(m), reverse=True)
+        others.sort(key=lambda m: self._calculate_effective_score(m), reverse=True)
+        return matches + others
 
     def _get_cache_key(self, model_name: str, prompt: str) -> str:
         hasher = hashlib.sha256()
@@ -190,64 +289,70 @@ class AIRouter:
                 self._last_cache_hit = True
                 return cached
 
-        if self.demo_mode:
-            # Simulate rate limit on first attempt for fallback testing if requested or randomized
-            if os.environ.get("SIMULATE_RATE_LIMIT") == "1":
-                os.environ.pop("SIMULATE_RATE_LIMIT", None)
-                raise RateLimitError(f"Simulated 429 Rate Limit for model {model.id}")
-            if os.environ.get("SIMULATE_EMPTY_RESPONSE") == "1":
-                os.environ.pop("SIMULATE_EMPTY_RESPONSE", None)
-                content = "   \n "
+        try:
+            if self.demo_mode:
+                # Simulate rate limit on first attempt for fallback testing if requested or randomized
+                if os.environ.get("SIMULATE_RATE_LIMIT") == "1":
+                    os.environ.pop("SIMULATE_RATE_LIMIT", None)
+                    raise RateLimitError(f"Simulated 429 Rate Limit for model {model.id}")
+                if os.environ.get("SIMULATE_EMPTY_RESPONSE") == "1":
+                    os.environ.pop("SIMULATE_EMPTY_RESPONSE", None)
+                    content = "   \n "
+                else:
+                    content = f"[DEMO RESULT from {model.id} ({model.model_name})] Handled prompt: {prompt[:60]}..."
             else:
-                content = f"[DEMO RESULT from {model.id} ({model.model_name})] Handled prompt: {prompt[:60]}..."
-        else:
-            api_key = os.environ.get(model.api_key_env, "")
-            if not api_key:
-                raise ValueError(f"API key environment variable {model.api_key_env} not set for model {model.id}")
+                api_key = os.environ.get(model.api_key_env, "")
+                if not api_key:
+                    raise ValueError(f"API key environment variable {model.api_key_env} not set for model {model.id}")
 
-            url = f"{model.base_url.rstrip('/')}/chat/completions"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": "ai-router/1.0"
-            }
-            payload = {
-                "model": model.model_name,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.3,
-                "max_tokens": 4096
-            }
+                url = f"{model.base_url.rstrip('/')}/chat/completions"
+                headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "ai-router/1.0"
+                }
+                payload = {
+                    "model": model.model_name,
+                    "messages": [
+                        {"role": "user", "content": prompt}
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 4096
+                }
 
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST"
-            )
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST"
+                )
 
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as response:
-                    res_data = json.loads(response.read().decode("utf-8"))
-                    content = res_data["choices"][0]["message"]["content"]
-            except urllib.error.HTTPError as e:
-                if e.code == 429:
-                    raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
-                body = e.read().decode("utf-8", errors="ignore")
-                raise RuntimeError(f"API HTTPError {e.code} for model {model.id}: {body}")
-            except Exception as e:
-                if "429" in str(e):
-                    raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
-                raise
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as response:
+                        res_data = json.loads(response.read().decode("utf-8"))
+                        content = res_data["choices"][0]["message"]["content"]
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
+                    body = e.read().decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"API HTTPError {e.code} for model {model.id}: {body}")
+                except Exception as e:
+                    if "429" in str(e):
+                        raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
+                    raise
 
-        if not content or not content.strip():
-            raise ValueError(f"Model {model.id} returned empty or whitespace-only response")
+            if not content or not content.strip():
+                raise ValueError(f"Model {model.id} returned empty or whitespace-only response")
 
-        if not self.no_cache and not bypass_cache:
-            self._set_cached_response(cache_key, content)
+            if not self.no_cache and not bypass_cache:
+                self._set_cached_response(cache_key, content)
 
-        return content
+            self._record_success(model.id)
+            return content
+        except Exception as e:
+            if not (isinstance(e, ValueError) and "API key environment variable" in str(e)):
+                self._record_failure(model.id)
+            raise
 
     def health_check(self) -> List[Dict[str, Any]]:
         """Run health check on all models in registry."""
@@ -329,6 +434,7 @@ class AIRouter:
         candidates = self.registry.find_by_specialty(specialty)
         if not candidates:
             candidates = self.registry.models
+        candidates = self._rank_candidates(candidates, specialty)
 
         tried = []
         last_error = None
@@ -370,6 +476,7 @@ class AIRouter:
     def plan_goal(self, goal: str) -> List[Dict[str, Any]]:
         """Ask planner model to split goal into subtasks."""
         planner_candidates = self.registry.find_by_specialty("planner")
+        planner_candidates = self._rank_candidates(planner_candidates, "planner")
         planner = None
         for m in planner_candidates:
             if self._is_model_available(m):

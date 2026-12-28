@@ -99,6 +99,7 @@ def test_user_agent_header(tmp_path, monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
 
     model = registry.models[0]
     res = router.call_model(model, "test prompt")
@@ -174,7 +175,7 @@ def test_empty_response_fallback(monkeypatch):
 
     res = router.execute_with_fallback("planner", "Test prompt for empty response")
     assert res["success"] is True
-    assert res["model_id"] != "planner-gemini"
+    assert res["model_id"] != "planner-nemotron-ultra"
     assert "DEMO RESULT" in res["output"]
 
 
@@ -202,6 +203,7 @@ def test_response_cache_hit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
 
     model = registry.models[0]
     prompt = "Hello cache"
@@ -240,6 +242,7 @@ def test_no_cache_flag(tmp_path, monkeypatch):
         return MockResponse()
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
 
     model = registry.models[0]
@@ -321,7 +324,29 @@ def test_health_check_statuses(monkeypatch):
     status_map = {r["model_id"]: r["status"] for r in results}
     assert status_map.get("planner-gemini") == "OK"
     assert status_map.get("coder-groq") == "RATE_LIMITED"
-    assert status_map.get("reviewer-openrouter") == "ERROR"
+    assert status_map.get("reviewer-gemma4-31b") == "ERROR"
+
+
+def test_priority_sorting():
+    registry = ModelRegistry("models.json")
+    coders = registry.find_by_specialty("coder")
+    priorities = [m.priority for m in coders if "coder" in [s.lower() for s in m.specialties]]
+    assert priorities == sorted(priorities, reverse=True)
+
+
+def test_failure_demotion(tmp_path):
+    registry = ModelRegistry("models.json")
+    cache_file = str(tmp_path / "test_demotion.db")
+    router = AIRouter(registry, demo_mode=True, cache_path=cache_file)
+    
+    candidates = router.registry.find_by_specialty("coder")
+    top_model = candidates[0]
+    
+    for _ in range(5):
+        router._record_failure(top_model.id)
+        
+    ranked = router._rank_candidates(candidates, "coder")
+    assert ranked[0].id != top_model.id
 
 
 
