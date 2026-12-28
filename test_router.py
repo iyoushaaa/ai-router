@@ -349,5 +349,96 @@ def test_failure_demotion(tmp_path):
     assert ranked[0].id != top_model.id
 
 
+def test_workspace_file_reading(tmp_path):
+    from router import read_workspace_files
+    (tmp_path / "hello.txt").write_text("hello workspace", encoding="utf-8")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "code.py").write_text("print('sub')", encoding="utf-8")
+
+    files = read_workspace_files(str(tmp_path))
+    assert files["hello.txt"] == "hello workspace"
+    assert files["sub/code.py"] == "print('sub')"
+
+
+def test_path_traversal_blocking(tmp_path):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=True)
+
+    # Valid path inside workspace
+    valid = router.safe_path(str(tmp_path), "safe.txt")
+    assert valid.startswith(str(tmp_path))
+
+    # Path traversal attempts should raise ValueError
+    import pytest
+    with pytest.raises(ValueError, match="Path traversal blocked"):
+        router.safe_path(str(tmp_path), "../outside.txt")
+
+    with pytest.raises(ValueError, match="Path traversal blocked"):
+        router.safe_path(str(tmp_path), "/etc/passwd")
+
+
+def test_workspace_file_writing_and_diff(tmp_path):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=True)
+
+    res = router.run_workspace(str(tmp_path), "Create test files", auto_approve=True)
+    assert res["success"] is True
+    assert (tmp_path / "solution.py").exists()
+    assert (tmp_path / "test_solution.py").exists()
+
+
+def test_workspace_auto_repair_on_failure(tmp_path, monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=False)
+
+    call_attempts = []
+
+    def mock_execute_with_fallback(self, specialty, prompt):
+        call_attempts.append(prompt)
+        if len(call_attempts) == 1:
+            return {
+                "success": True,
+                "model_id": "coder-default",
+                "output": json.dumps([
+                    {"path": "bad.py", "content": "def broken_syntax(\n"}
+                ])
+            }
+        else:
+            return {
+                "success": True,
+                "model_id": "coder-default",
+                "output": json.dumps([
+                    {"path": "bad.py", "content": "def working():\n    return True\n"}
+                ])
+            }
+
+    monkeypatch.setattr(AIRouter, "execute_with_fallback", mock_execute_with_fallback)
+
+    res = router.run_workspace(str(tmp_path), "Fix code", auto_approve=True)
+    assert res["success"] is True
+    assert len(call_attempts) == 2
+    assert "py_compile error" in call_attempts[1] or "syntax" in call_attempts[1].lower()
+
+
+def test_workspace_interactive_prompt_rejection(tmp_path, monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=True)
+
+    monkeypatch.setattr("builtins.input", lambda prompt_str: "n")
+    res = router.run_workspace(str(tmp_path), "Test rejection", auto_approve=False)
+    assert not (tmp_path / "solution.py").exists()
+
+
+def test_workspace_interactive_prompt_approval(tmp_path, monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=True)
+
+    monkeypatch.setattr("builtins.input", lambda prompt_str: "y")
+    res = router.run_workspace(str(tmp_path), "Test approval", auto_approve=False)
+    assert (tmp_path / "solution.py").exists()
+
+
+
 
 

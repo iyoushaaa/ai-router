@@ -8,14 +8,105 @@ and a fully offline --demo mode.
 
 import argparse
 import dataclasses
+import difflib
 import hashlib
 import json
 import os
+import py_compile
 import sqlite3
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
+
+
+def read_workspace_files(workspace_dir: str) -> Dict[str, str]:
+    files = {}
+    base = os.path.abspath(workspace_dir)
+    ignore_dirs = {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv"}
+    for root, dirs, filenames in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            abs_path = os.path.join(root, filename)
+            rel_path = os.path.relpath(abs_path, base)
+            try:
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                files[rel_path] = content
+            except Exception:
+                pass
+    return files
+
+
+def show_diff(old_content: str, new_content: str, filepath: str) -> str:
+    old_lines = old_content.splitlines(keepends=True)
+    new_lines = new_content.splitlines(keepends=True)
+    diff = list(difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f"a/{filepath}",
+        tofile=f"b/{filepath}"
+    ))
+    return "".join(diff)
+
+
+def prompt_user_approval(filepath: str, diff_str: str) -> bool:
+    print(f"\n--- Proposed Diff for {filepath} ---")
+    print(diff_str if diff_str else "(New file or no changes)")
+    try:
+        choice = input(f"Apply changes to {filepath}? [y/N]: ").strip().lower()
+        return choice in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def validate_workspace(workspace_dir: str) -> tuple[bool, str]:
+    error_msgs = []
+    base = os.path.abspath(workspace_dir)
+    
+    # 1. py_compile on .py files
+    for root, dirs, filenames in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv"}]
+        for filename in filenames:
+            if filename.endswith(".py"):
+                py_path = os.path.join(root, filename)
+                try:
+                    py_compile.compile(py_path, doraise=True)
+                except Exception as e:
+                    rel = os.path.relpath(py_path, base)
+                    error_msgs.append(f"py_compile error in {rel}:\n{e}")
+
+    # 2. pytest if test_*.py files exist
+    has_tests = False
+    for root, dirs, filenames in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv"}]
+        for filename in filenames:
+            if filename.startswith("test_") and filename.endswith(".py"):
+                has_tests = True
+                break
+        if has_tests:
+            break
+
+    if has_tests:
+        try:
+            res = subprocess.run(
+                [sys.executable, "-m", "pytest", "-v"],
+                cwd=base,
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+            if res.returncode != 0:
+                error_msgs.append(f"pytest failed (exit code {res.returncode}):\nStdout:\n{res.stdout}\nStderr:\n{res.stderr}")
+        except Exception as e:
+            error_msgs.append(f"Failed to run pytest: {e}")
+
+    if error_msgs:
+        return False, "\n\n".join(error_msgs)
+    return True, ""
 
 
 @dataclasses.dataclass
@@ -636,10 +727,150 @@ class AIRouter:
         print(report_md)
         return final_report
 
+    def safe_path(self, workspace_dir: str, target_path: str) -> str:
+        base = os.path.abspath(workspace_dir)
+        if os.path.isabs(target_path):
+            abs_target = os.path.abspath(target_path)
+        else:
+            abs_target = os.path.abspath(os.path.join(base, target_path))
+        common = os.path.commonpath([base, abs_target])
+        if common != base:
+            raise ValueError(f"Path traversal blocked: {target_path} is outside workspace {base}")
+        return abs_target
+
+    def run_workspace(self, workspace_dir: str, goal: str, auto_approve: bool = False) -> Dict[str, Any]:
+        abs_workspace = os.path.abspath(workspace_dir)
+        if not os.path.isdir(abs_workspace):
+            raise NotADirectoryError(f"Workspace directory does not exist: {workspace_dir}")
+
+        print(f"🛠️ [AIRouter] Starting workspace mode in: {abs_workspace}")
+        print(f"🎯 Goal: {goal}")
+
+        repair_attempts = 2
+        current_attempt = 0
+        last_error = ""
+
+        while current_attempt <= repair_attempts:
+            files_dict = read_workspace_files(abs_workspace)
+            files_desc = "\n".join([f"### File: {path}\n```\n{content}\n```" for path, content in files_dict.items()])
+
+            if current_attempt == 0:
+                prompt = (
+                    f"You are an expert AI Coder. You are working in workspace directory: {abs_workspace}.\n"
+                    f"User Goal / Task: {goal}\n\n"
+                    f"Existing workspace files:\n{files_desc}\n\n"
+                    f"Return your requested file edits as a JSON array of objects with keys \"path\" (relative path to file) and \"content\" (complete new file content).\n"
+                    f"Respond STRICTLY in valid JSON array format. No extra markdown or text outside JSON."
+                )
+            else:
+                prompt = (
+                    f"You are an expert AI Coder. Your previous file edits caused the following compilation or test failure:\n"
+                    f"{last_error}\n\n"
+                    f"Please fix the code and return a corrected JSON array of objects with keys \"path\" and \"content\".\n"
+                    f"Respond STRICTLY in valid JSON array format. No extra markdown or text outside JSON."
+                )
+
+            self.log(f"Calling coder model for workspace task (attempt {current_attempt + 1})...")
+            
+            if self.demo_mode and "SIMULATE_EMPTY_RESPONSE" not in os.environ:
+                if current_attempt == 0:
+                    res = {
+                        "success": True,
+                        "model_id": "demo-coder",
+                        "output": json.dumps([
+                            {"path": "solution.py", "content": "def run():\n    return 42\n"},
+                            {"path": "test_solution.py", "content": "from solution import run\ndef test_run():\n    assert run() == 42\n"}
+                        ])
+                    }
+                else:
+                    res = {
+                        "success": True,
+                        "model_id": "demo-coder",
+                        "output": json.dumps([
+                            {"path": "solution.py", "content": "def run():\n    return 42\n"},
+                            {"path": "test_solution.py", "content": "from solution import run\ndef test_run():\n    assert run() == 42\n"}
+                        ])
+                    }
+            else:
+                res = self.execute_with_fallback("coder", prompt)
+
+            if not res["success"]:
+                return {"success": False, "error": f"Coder model failed to execute: {res.get('error')}"}
+
+            output_text = res["output"].strip()
+            if output_text.startswith("```json"):
+                output_text = output_text[7:]
+            if output_text.startswith("```"):
+                output_text = output_text[3:]
+            if output_text.endswith("```"):
+                output_text = output_text[:-3]
+            output_text = output_text.strip()
+
+            try:
+                edits = json.loads(output_text)
+                if not isinstance(edits, list):
+                    raise ValueError("Model response is not a JSON list of edits")
+            except Exception as e:
+                last_error = f"Failed to parse JSON response from coder model: {e}\nRaw response:\n{output_text}"
+                print(f"❌ {last_error}")
+                current_attempt += 1
+                continue
+
+            for edit in edits:
+                rel_path = edit.get("path")
+                new_content = edit.get("content")
+                if not rel_path or new_content is None:
+                    continue
+
+                try:
+                    target_path = self.safe_path(abs_workspace, rel_path)
+                except Exception as e:
+                    print(f"❌ Security violation / Path traversal blocked for path '{rel_path}': {e}")
+                    continue
+
+                old_content = ""
+                if os.path.exists(target_path):
+                    try:
+                        with open(target_path, "r", encoding="utf-8") as f:
+                            old_content = f.read()
+                    except Exception:
+                        pass
+
+                diff_str = show_diff(old_content, new_content, rel_path)
+                approved = auto_approve
+                if not auto_approve:
+                    approved = prompt_user_approval(rel_path, diff_str)
+                else:
+                    print(f"\n--- Proposed Diff for {rel_path} (Auto-Approved) ---")
+                    print(diff_str if diff_str else "(New file or no changes)")
+
+                if approved:
+                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                    with open(target_path, "w", encoding="utf-8") as f:
+                        f.write(new_content)
+                    print(f"💾 Written file: {rel_path}")
+                else:
+                    print(f"🚫 Skipped file: {rel_path}")
+
+            print("🔍 Running validation (py_compile & pytest)...")
+            val_success, val_error = validate_workspace(abs_workspace)
+            if val_success:
+                print("✅ Workspace validation passed successfully!")
+                return {"success": True, "attempts": current_attempt + 1}
+            else:
+                last_error = val_error
+                print(f"❌ Validation failed on attempt {current_attempt + 1}:\n{last_error}")
+                current_attempt += 1
+
+        print(f"❌ Workspace task failed after {repair_attempts} repair attempts.")
+        return {"success": False, "error": last_error, "attempts": current_attempt}
+
 
 def main():
     parser = argparse.ArgumentParser(description="Zero-dependency Python 3 Multi-Model AI Router")
     parser.add_argument("--goal", type=str, help="High-level goal for the AI router")
+    parser.add_argument("--workspace", type=str, help="Path to workspace directory for Claude Code-style editing")
+    parser.add_argument("--auto-approve", action="store_true", help="Automatically approve file edits without interactive prompt")
     parser.add_argument("--models", type=str, default="models.json", help="Path to models registry JSON")
     parser.add_argument("--output", type=str, help="Path to save output report file")
     parser.add_argument("--demo", action="store_true", help="Run offline demo mode without API keys")
@@ -649,9 +880,9 @@ def main():
 
     args = parser.parse_args()
 
-    if not args.goal and not args.demo and not args.health_check:
+    if not args.goal and not args.demo and not args.health_check and not args.workspace:
         parser.print_help()
-        print("\nError: --goal is required (or use --demo or --health-check).")
+        print("\nError: --goal is required (or use --demo, --health-check, or --workspace).")
         sys.exit(1)
 
     registry = ModelRegistry(args.models)
@@ -659,6 +890,11 @@ def main():
 
     if args.health_check:
         router.health_check()
+        return
+
+    if args.workspace:
+        goal = args.goal or "Examine and improve workspace files as requested"
+        router.run_workspace(args.workspace, goal, auto_approve=args.auto_approve)
         return
 
     goal = args.goal or "Build a scalable web scraper with rate limiting and error handling"
