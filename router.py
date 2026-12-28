@@ -27,6 +27,20 @@ class ModelConfig:
     specialties: List[str]
 
 
+def get_provider(model: ModelConfig) -> str:
+    if model.api_key_env:
+        base = model.api_key_env.replace("_API_KEY", "").replace("_KEY", "").lower()
+        if base:
+            return base
+    if "groq.com" in model.base_url:
+        return "groq"
+    if "googleapis.com" in model.base_url:
+        return "gemini"
+    if "openrouter.ai" in model.base_url:
+        return "openrouter"
+    return "custom"
+
+
 class ModelRegistry:
     def __init__(self, registry_path: str = "models.json"):
         self.models: List[ModelConfig] = []
@@ -165,11 +179,11 @@ class AIRouter:
             return True
         return bool(os.environ.get(model.api_key_env))
 
-    def call_model(self, model: ModelConfig, prompt: str) -> str:
+    def call_model(self, model: ModelConfig, prompt: str, timeout: int = 30, bypass_cache: bool = False) -> str:
         """Execute a completion request against a model with OpenAI-compatible API format."""
         cache_key = self._get_cache_key(model.model_name, prompt)
         self._last_cache_hit = False
-        if not self.no_cache:
+        if not self.no_cache and not bypass_cache:
             cached = self._get_cached_response(cache_key)
             if cached is not None:
                 self.log(f"Cache hit for model {model.id} ({model.model_name})")
@@ -214,7 +228,7 @@ class AIRouter:
             )
 
             try:
-                with urllib.request.urlopen(req, timeout=30) as response:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
                     res_data = json.loads(response.read().decode("utf-8"))
                     content = res_data["choices"][0]["message"]["content"]
             except urllib.error.HTTPError as e:
@@ -230,10 +244,85 @@ class AIRouter:
         if not content or not content.strip():
             raise ValueError(f"Model {model.id} returned empty or whitespace-only response")
 
-        if not self.no_cache:
+        if not self.no_cache and not bypass_cache:
             self._set_cached_response(cache_key, content)
 
         return content
+
+    def health_check(self) -> List[Dict[str, Any]]:
+        """Run health check on all models in registry."""
+        import time
+
+        print(f"🏥 [AIRouter] Running health check on {len(self.registry.models)} models...\n")
+        
+        results = []
+        
+        print(f"{'Model ID':<20} {'Provider/Model Name':<35} {'Status':<15} {'Latency':<10}")
+        print("-" * 82)
+
+        for model in self.registry.models:
+            provider = get_provider(model)
+            provider_model = f"{provider}/{model.model_name}"
+            
+            if not self.demo_mode and (not model.api_key_env or not os.environ.get(model.api_key_env)):
+                status = "NO_KEY"
+                latency_str = "-"
+                print(f"{model.id:<20} {provider_model:<35} {status:<15} {latency_str:<10}")
+                results.append({
+                    "model_id": model.id,
+                    "provider_model": provider_model,
+                    "status": status,
+                    "latency": None
+                })
+                continue
+
+            start_time = time.time()
+            try:
+                if self.demo_mode:
+                    time.sleep(0.01)
+                    self.call_model(model, "Hi", timeout=5, bypass_cache=True)
+                else:
+                    self.call_model(model, "Hi", timeout=5, bypass_cache=True)
+                
+                elapsed = time.time() - start_time
+                status = "OK"
+                latency_str = f"{elapsed:.2f}s"
+                results.append({
+                    "model_id": model.id,
+                    "provider_model": provider_model,
+                    "status": status,
+                    "latency": elapsed
+                })
+            except RateLimitError:
+                elapsed = time.time() - start_time
+                status = "RATE_LIMITED"
+                latency_str = f"{elapsed:.2f}s"
+                results.append({
+                    "model_id": model.id,
+                    "provider_model": provider_model,
+                    "status": status,
+                    "latency": elapsed
+                })
+            except Exception as e:
+                elapsed = time.time() - start_time
+                err_str = str(e)
+                if "429" in err_str or isinstance(e, RateLimitError):
+                    status = "RATE_LIMITED"
+                else:
+                    status = "ERROR"
+                latency_str = f"{elapsed:.2f}s"
+                results.append({
+                    "model_id": model.id,
+                    "provider_model": provider_model,
+                    "status": status,
+                    "latency": elapsed,
+                    "error": err_str
+                })
+
+            print(f"{model.id:<20} {provider_model:<35} {status:<15} {latency_str:<10}")
+
+        print("-" * 82)
+        return results
 
     def execute_with_fallback(self, specialty: str, prompt: str) -> Dict[str, Any]:
         """Execute prompt against a model matching specialty, with automatic fallback on rate limit."""
@@ -449,18 +538,23 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Run offline demo mode without API keys")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose debug logging")
     parser.add_argument("--no-cache", action="store_true", help="Bypass response cache")
+    parser.add_argument("--health-check", action="store_true", help="Run health check on all models in registry")
 
     args = parser.parse_args()
 
-    if not args.goal and not args.demo:
+    if not args.goal and not args.demo and not args.health_check:
         parser.print_help()
-        print("\nError: --goal is required (or use --demo for offline demonstration).")
+        print("\nError: --goal is required (or use --demo or --health-check).")
         sys.exit(1)
-
-    goal = args.goal or "Build a scalable web scraper with rate limiting and error handling"
 
     registry = ModelRegistry(args.models)
     router = AIRouter(registry, demo_mode=args.demo, verbose=args.verbose, no_cache=args.no_cache)
+
+    if args.health_check:
+        router.health_check()
+        return
+
+    goal = args.goal or "Build a scalable web scraper with rate limiting and error handling"
     router.run(goal, output_file=args.output)
 
 

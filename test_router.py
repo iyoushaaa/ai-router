@@ -271,5 +271,55 @@ def test_subtask_stats_tracking():
         assert "fallback_used" in exec_info
 
 
+def test_health_check_demo_mode():
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=True)
+    results = router.health_check()
+    assert isinstance(results, list)
+    assert len(results) == len(registry.models)
+    for r in results:
+        assert r["status"] == "OK"
+        assert r["latency"] is not None
+
+
+def test_health_check_no_key(monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=False)
+    for m in registry.models:
+        if m.api_key_env:
+            monkeypatch.delenv(m.api_key_env, raising=False)
+
+    results = router.health_check()
+    assert len(results) == len(registry.models)
+    for r in results:
+        assert r["status"] == "NO_KEY"
+        assert r["latency"] is None
+
+
+def test_health_check_statuses(monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=False)
+
+    for m in registry.models:
+        if m.api_key_env:
+            monkeypatch.setenv(m.api_key_env, "test-key")
+
+    def mock_call_model(self, model, prompt, timeout=30, bypass_cache=False):
+        if model.id == "planner-gemini":
+            return "OK"
+        elif model.id == "coder-groq":
+            raise RateLimitError("Rate limit 429")
+        else:
+            raise RuntimeError("Connection error")
+
+    monkeypatch.setattr(AIRouter, "call_model", mock_call_model)
+
+    results = router.health_check()
+    status_map = {r["model_id"]: r["status"] for r in results}
+    assert status_map.get("planner-gemini") == "OK"
+    assert status_map.get("coder-groq") == "RATE_LIMITED"
+    assert status_map.get("reviewer-openrouter") == "ERROR"
+
+
 
 

@@ -17,12 +17,19 @@ python3 router.py --goal "Build a microservice with authentication and rate limi
 
 ### Flags & Options
 
-- `--goal`: High-level goal for the AI router (required unless `--demo` is used).
+- `--goal`: High-level goal for the AI router (required unless `--demo` or `--health-check` is used).
+- `--health-check`: Check health status of all models in the registry (prints status table with latencies).
 - `--models`: Path to the models registry JSON file (default: `models.json`).
 - `--output`: Path to save the final markdown execution report.
 - `--demo`: Run in offline demo mode without requiring real API keys.
 - `--verbose`: Enable verbose debug logging.
 - `--no-cache`: Bypass the SQLite response cache (`cache.db`).
+
+### Health Check Example
+
+```bash
+python3 router.py --health-check --demo
+```
 
 ## Testing
 
