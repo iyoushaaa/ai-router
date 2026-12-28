@@ -439,6 +439,68 @@ def test_workspace_interactive_prompt_approval(tmp_path, monkeypatch):
     assert (tmp_path / "solution.py").exists()
 
 
+def test_redteam_provider_selection(monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=False)
+
+    # Set up environment so multiple providers are "available"
+    monkeypatch.setenv("GEMINI_API_KEY", "key1")
+    monkeypatch.setenv("GROQ_API_KEY", "key2")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "key3")
+
+    # If coder is from OpenRouter
+    reviewer = router._select_redteam_reviewer("coder-particle1") # Particle1 is OpenRouter
+    assert reviewer is not None
+    # Reviewer should NOT be from OpenRouter if possible
+    from router import get_provider
+    assert get_provider(reviewer) != "openrouter"
+
+    # If coder is from Gemini
+    reviewer = router._select_redteam_reviewer("planner-gemini")
+    assert reviewer is not None
+    assert get_provider(reviewer) != "gemini"
+
+
+def test_redteam_catch_and_patch(tmp_path, monkeypatch):
+    registry = ModelRegistry("models.json")
+    router = AIRouter(registry, demo_mode=False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "key")
+    monkeypatch.setenv("GROQ_API_KEY", "key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "key")
+
+    call_counts = {"coder": 0, "reviewer": 0}
+
+    def mock_call_model(self, model, prompt, **kwargs):
+        if "Security Reviewer" in prompt:
+            call_counts["reviewer"] += 1
+            return json.dumps({"path": "test_redteam.py", "content": "def test_fail(): assert False"})
+        else:
+            call_counts["coder"] += 1
+            if call_counts["coder"] == 1:
+                return json.dumps([{"path": "foo.py", "content": "def foo(): return 1"}])
+            else:
+                # Repair round
+                return json.dumps([{"path": "foo.py", "content": "def foo(): return 2"}])
+
+    monkeypatch.setattr(AIRouter, "call_model", mock_call_model)
+
+    # We need to mock validate_workspace to return True for the first coder attempt
+    # so redteam is triggered.
+    import router as router_mod
+    def mock_validate(workspace_dir):
+        return True, ""
+    
+    monkeypatch.setattr(router_mod, "validate_workspace", mock_validate)
+
+    # Run workspace with redteam enabled
+    res = router.run_workspace(str(tmp_path), "Test redteam", auto_approve=True, redteam=True)
+    
+    assert res["success"] is True
+    assert call_counts["reviewer"] == 1
+    assert call_counts["coder"] == 2 # Initial + Repair
+
+
 
 
 

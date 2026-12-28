@@ -12,6 +12,7 @@ import difflib
 import hashlib
 import json
 import os
+import shutil
 import py_compile
 import sqlite3
 import subprocess
@@ -78,6 +79,28 @@ def validate_workspace(workspace_dir: str) -> tuple[bool, str]:
                 except Exception as e:
                     rel = os.path.relpath(py_path, base)
                     error_msgs.append(f"py_compile error in {rel}:\n{e}")
+
+    # 1b. node --check on .js files if node is installed
+    if shutil.which("node"):
+        for root, dirs, filenames in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv"}]
+            for filename in filenames:
+                if filename.endswith(".js") and not filename.startswith("."):
+                    js_path = os.path.join(root, filename)
+                    try:
+                        res = subprocess.run(
+                            ["node", "--check", js_path],
+                            cwd=base,
+                            capture_output=True,
+                            text=True,
+                            timeout=30
+                        )
+                        if res.returncode != 0:
+                            rel = os.path.relpath(js_path, base)
+                            error_msgs.append(f"node --check error in {rel}:\nStdout:\n{res.stdout}\nStderr:\n{res.stderr}")
+                    except Exception as e:
+                        rel = os.path.relpath(js_path, base)
+                        error_msgs.append(f"Failed to run node --check on {rel}: {e}")
 
     # 2. pytest if test_*.py files exist
     has_tests = False
@@ -369,8 +392,11 @@ class AIRouter:
             return True
         return bool(os.environ.get(model.api_key_env))
 
-    def call_model(self, model: ModelConfig, prompt: str, timeout: int = 30, bypass_cache: bool = False) -> str:
+    def call_model(self, model: ModelConfig, prompt: str, timeout: int = 30, bypass_cache: bool = False, max_tokens: Optional[int] = None) -> str:
         """Execute a completion request against a model with OpenAI-compatible API format."""
+        if max_tokens is None:
+            max_tokens = 12000 if "coder" in [s.lower() for s in model.specialties] else 4096
+
         cache_key = self._get_cache_key(model.model_name, prompt)
         self._last_cache_hit = False
         if not self.no_cache and not bypass_cache:
@@ -402,35 +428,45 @@ class AIRouter:
                     "Authorization": f"Bearer {api_key}",
                     "User-Agent": "ai-router/1.0"
                 }
-                payload = {
-                    "model": model.model_name,
-                    "messages": [
-                        {"role": "user", "content": prompt}
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 4096
-                }
 
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=headers,
-                    method="POST"
-                )
+                current_max_tokens = max_tokens
+                content = None
+                for attempt in range(2):
+                    payload = {
+                        "model": model.model_name,
+                        "messages": [
+                            {"role": "user", "content": prompt}
+                        ],
+                        "temperature": 0.3,
+                        "max_tokens": current_max_tokens
+                    }
 
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout) as response:
-                        res_data = json.loads(response.read().decode("utf-8"))
-                        content = res_data["choices"][0]["message"]["content"]
-                except urllib.error.HTTPError as e:
-                    if e.code == 429:
-                        raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
-                    body = e.read().decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"API HTTPError {e.code} for model {model.id}: {body}")
-                except Exception as e:
-                    if "429" in str(e):
-                        raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
-                    raise
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=headers,
+                        method="POST"
+                    )
+
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout) as response:
+                            res_data = json.loads(response.read().decode("utf-8"))
+                            content = res_data["choices"][0]["message"]["content"]
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code == 429:
+                            raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
+                        body = e.read().decode("utf-8", errors="ignore")
+                        if e.code == 400 and current_max_tokens > 4096 and ("max_tokens" in body.lower() or "token" in body.lower() or "limit" in body.lower() or "exceed" in body.lower()):
+                            if attempt == 0:
+                                self.log(f"API 400 error regarding max_tokens ({body}). Retrying once with max_tokens=4096...")
+                                current_max_tokens = 4096
+                                continue
+                        raise RuntimeError(f"API HTTPError {e.code} for model {model.id}: {body}")
+                    except Exception as e:
+                        if "429" in str(e):
+                            raise RateLimitError(f"Rate limit (429) hit on model {model.id}")
+                        raise
 
             if not content or not content.strip():
                 raise ValueError(f"Model {model.id} returned empty or whitespace-only response")
@@ -738,7 +774,33 @@ class AIRouter:
             raise ValueError(f"Path traversal blocked: {target_path} is outside workspace {base}")
         return abs_target
 
-    def run_workspace(self, workspace_dir: str, goal: str, auto_approve: bool = False) -> Dict[str, Any]:
+    def _select_redteam_reviewer(self, coder_model_id: str) -> Optional[ModelConfig]:
+        coder_model = None
+        for m in self.registry.models:
+            if m.id == coder_model_id:
+                coder_model = m
+                break
+        
+        coder_provider = get_provider(coder_model) if coder_model else None
+        
+        candidates = self.registry.find_by_specialty("reviewer")
+        # Filter for different provider
+        cross_provider_candidates = [
+            m for m in candidates 
+            if self._is_model_available(m) and get_provider(m) != coder_provider
+        ]
+        
+        if cross_provider_candidates:
+            return self._rank_candidates(cross_provider_candidates, "reviewer")[0]
+        
+        # Fallback to any available reviewer if no cross-provider available
+        available_candidates = [m for m in candidates if self._is_model_available(m)]
+        if available_candidates:
+            return self._rank_candidates(available_candidates, "reviewer")[0]
+            
+        return None
+
+    def run_workspace(self, workspace_dir: str, goal: str, auto_approve: bool = False, redteam: bool = False) -> Dict[str, Any]:
         abs_workspace = os.path.abspath(workspace_dir)
         if not os.path.isdir(abs_workspace):
             raise NotADirectoryError(f"Workspace directory does not exist: {workspace_dir}")
@@ -749,6 +811,8 @@ class AIRouter:
         repair_attempts = 2
         current_attempt = 0
         last_error = ""
+        redteam_repair_done = False
+        redteam_model_id = None
 
         while current_attempt <= repair_attempts:
             files_dict = read_workspace_files(abs_workspace)
@@ -854,7 +918,62 @@ class AIRouter:
 
             print("🔍 Running validation (py_compile & pytest)...")
             val_success, val_error = validate_workspace(abs_workspace)
+            
+            if val_success and redteam and not redteam_repair_done:
+                print(f"🛡️ [Red-Team] Starting adversarial review (Coder: {res['model_id']})...")
+                reviewer = self._select_redteam_reviewer(res["model_id"])
+                if not reviewer:
+                    print("⚠️ No reviewer available for red-team.")
+                else:
+                    redteam_model_id = reviewer.id
+                    rt_prompt = (
+                        f"You are an expert Security Reviewer. Review the following code for edge-case and security vulnerabilities.\n"
+                        f"Goal: {goal}\n\nExisting workspace files:\n{files_desc}\n\n"
+                        f"Write adversarial edge-case and security pytest tests to uncover bugs.\n"
+                        f"Respond STRICTLY in JSON format: {{\"path\": \"test_redteam.py\", \"content\": \"...\"}}. No extra markdown or text outside JSON."
+                    )
+                    
+                    try:
+                        if self.demo_mode:
+                            rt_content = "def test_adversarial():\n    # Simulated adversarial failure\n    assert False, \"Simulated Red-Team Catch\""
+                            rt_output = json.dumps({"path": "test_redteam.py", "content": rt_content})
+                        else:
+                            rt_output = self.call_model(reviewer, rt_prompt)
+                        
+                        cleaned_rt = rt_output.strip()
+                        if cleaned_rt.startswith("```json"): cleaned_rt = cleaned_rt[7:]
+                        if cleaned_rt.startswith("```"): cleaned_rt = cleaned_rt[3:]
+                        if cleaned_rt.endswith("```"): cleaned_rt = cleaned_rt[:-3]
+                        
+                        rt_data = json.loads(cleaned_rt.strip())
+                        rt_path = self.safe_path(abs_workspace, rt_data["path"])
+                        with open(rt_path, "w", encoding="utf-8") as f:
+                            f.write(rt_data["content"])
+                        print(f"🛡️ [Red-Team] Generated adversarial tests: {rt_data['path']}")
+                        
+                        # Validate test_redteam.py
+                        py_compile.compile(rt_path, doraise=True)
+                        rt_res = subprocess.run(
+                            [sys.executable, "-m", "pytest", rt_path, "-v"],
+                            cwd=abs_workspace, capture_output=True, text=True, timeout=60
+                        )
+                        
+                        if rt_res.returncode != 0:
+                            print(f"🛡️ [Red-Team] 🚩 Red-Team caught an issue!")
+                            last_error = f"Red-Team adversarial test failure:\n{rt_res.stdout}\n{rt_res.stderr}"
+                            val_success = False
+                            redteam_repair_done = True # We only do 1 repair round for redteam
+                            current_attempt += 1
+                            continue
+                        else:
+                            print(f"🛡️ [Red-Team] ✅ No issues caught by Red-Team.")
+                            print(f"🚩 Red-Team Summary: Coder({res['model_id']}) vs Red-Team({redteam_model_id}) | Result: Clean")
+                    except Exception as e:
+                        print(f"🛡️ [Red-Team] ⚠️ Red-Team check failed to execute: {e}")
+
             if val_success:
+                if redteam and redteam_model_id:
+                    print(f"🚩 Red-Team Summary: Coder({res['model_id']}) vs Red-Team({redteam_model_id}) | Result: Patched")
                 print("✅ Workspace validation passed successfully!")
                 return {"success": True, "attempts": current_attempt + 1}
             else:
@@ -877,6 +996,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="Enable verbose debug logging")
     parser.add_argument("--no-cache", action="store_true", help="Bypass response cache")
     parser.add_argument("--health-check", action="store_true", help="Run health check on all models in registry")
+    parser.add_argument("--redteam", action="store_true", help="Enable red-team adversarial review in workspace mode")
 
     args = parser.parse_args()
 
@@ -894,7 +1014,7 @@ def main():
 
     if args.workspace:
         goal = args.goal or "Examine and improve workspace files as requested"
-        router.run_workspace(args.workspace, goal, auto_approve=args.auto_approve)
+        router.run_workspace(args.workspace, goal, auto_approve=args.auto_approve, redteam=args.redteam)
         return
 
     goal = args.goal or "Build a scalable web scraper with rate limiting and error handling"
