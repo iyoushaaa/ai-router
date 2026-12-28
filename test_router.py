@@ -135,6 +135,9 @@ def test_skip_unset_api_key_models(monkeypatch):
 
 
 def test_context_chaining(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     registry = ModelRegistry("models.json")
     router = AIRouter(registry, demo_mode=False)
 
