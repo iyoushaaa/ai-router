@@ -1,5 +1,8 @@
 # AI Router
 
+[https://github.com/iyoushaaa/ai-router/actions/workflows/ci.yml/badge.svg]
+
+
 A zero-dependency Python 3 multi-model AI router supporting registry loading (`models.json`), task decomposition, model matching by specialty tags, automatic 429/rate-limit fallback execution, response caching (SQLite), and an offline `--demo` mode.
 
 ## Setup
@@ -37,3 +40,7 @@ Run tests with `pytest`:
 ```bash
 pytest
 ```
+
+## How It Works
+
+`--goal` → Planner splits into subtasks → Specialty routing (Gemini / Groq / OpenRouter) → Auto-fallback on rate limits or empty responses → Context chaining → SHA-256 SQLite cache → Report + stats
